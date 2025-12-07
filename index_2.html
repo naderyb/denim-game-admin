@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <title>Admin – Jean-Quiz LIVE</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Playfair+Display:wght@700;900&display=swap" rel="stylesheet">
+  <style>
+    body{background:#0d1b2a;color:#fff;font-family:'Inter',sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center;padding:2rem;}
+    h1{font-family:'Playfair Display',serif;font-size:4rem;margin-bottom:2rem;}
+    #winners{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1.5rem;}
+    .winner{background:linear-gradient(135deg,#415a77 0%,#778da9 100%);padding:2rem;border-radius:20px;font-size:1.8rem;font-weight:700;animation:pop .5s ease;}
+    @keyframes pop{from{transform:scale(.8);opacity:0}}
+    .admin-controls{margin-top:1.5rem;display:flex;gap:.75rem;justify-content:center;}
+    .clear-btn{background:#c0392b;color:#fff;border:none;padding:.7rem 1rem;border-radius:10px;cursor:pointer;font-weight:700;}
+    .clear-btn:hover{opacity:.9;transform:translateY(-2px);transition:all .15s}
+  </style>
+</head>
+<body>
+  <div>
+    <h1>5/5 Qualifiés – LIVE</h1>
+    <div id="winners"></div>
+
+    <!-- admin controls (only shown on allowed admin hosts) -->
+    <div id="adminControls" class="admin-controls" style="display:none">
+      <button id="clearBtn" class="clear-btn" onclick="clearWinners()">Vider la liste (admin)</button>
+    </div>
+  </div>
+
+  <script>
+    // replacement/extended script for robust cross-tab updates
+    (function(){
+      const winnersEl = document.getElementById('winners');
+      let lastSerialized = null;
+      let lastApiSerialized = null;
+
+      // Configure these endpoints to match your backend (use absolute URL for cross-subdomain)
+      const API_URL = 'https://denim-game.vercel.app/api/winners';           // returns JSON array
+      const SSE_URL = 'https://denim-game.vercel.app/api/winners/stream';   // optional SSE endpoint (EventSource)
+      const CLEAR_URL = 'https://denim-game.vercel.app/api/winners/clear';  // clear-only endpoint (admin)
+
+      // show admin controls only on allowed admin hosts (adjust list as needed)
+      const allowedAdminHosts = ['denim-game-admin.vercel.app','localhost'];
+      if (allowedAdminHosts.includes(window.location.hostname)) {
+        const adminControls = document.getElementById('adminControls');
+        if (adminControls) adminControls.style.display = '';
+      }
+
+      function normalizeList(raw) {
+        if (!Array.isArray(raw)) return [];
+        return raw.map(p => {
+          if (typeof p === 'string') return { name: p };
+          if (p && typeof p === 'object' && 'name' in p) return { name: String(p.name) };
+          return { name: String(p) };
+        });
+      }
+
+      function doRender(list) {
+        winnersEl.innerHTML = list.map(p => `<div class="winner">${escapeHtml(p.name)}</div>`).join('');
+      }
+
+      function escapeHtml(s){
+        return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      }
+
+      function refreshFromLocal(force){
+        const raw = localStorage.getItem('qualified') || '[]';
+        if (!force && raw === lastSerialized) return;
+        lastSerialized = raw;
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch(e){ parsed = []; }
+        const list = normalizeList(parsed);
+        doRender(list);
+      }
+
+      async function fetchFromApi(force){
+        try {
+          const res = await fetch(API_URL, {cache: 'no-store'});
+          if (!res.ok) return;
+          const data = await res.json();
+          const serialized = JSON.stringify(data);
+          if (!force && serialized === lastApiSerialized) return;
+          lastApiSerialized = serialized;
+          // Mirror to localStorage so other tabs can pick it up via storage/BroadcastChannel
+          try { localStorage.setItem('qualified', serialized); } catch(e){}
+          // Render directly
+          const list = normalizeList(data);
+          doRender(list);
+        } catch (err) {
+          // network error -> ignore, keep existing UI
+        }
+      }
+
+      // Admin: clear winners (prompt for admin key, POST to clear endpoint)
+      async function clearWinners(){
+        const key = prompt('Entrer la clé admin pour vider la liste :');
+        if(!key) return;
+        try {
+          const res = await fetch(CLEAR_URL, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-admin-key': key
+            },
+            body: JSON.stringify({ adminKey: key })
+          });
+          if (!res.ok) {
+            let err = 'Échec';
+            try { const j = await res.json(); err = j.error || err; } catch(e){}
+            alert('Erreur : ' + err);
+            return;
+          }
+          // clear localStorage and refresh UI
+          try { localStorage.setItem('qualified','[]'); } catch(e){}
+          refreshFromLocal(true);
+          alert('Liste des qualifiés vidée.');
+        } catch(e){
+          alert('Erreur réseau lors de la requête de vidage.');
+        }
+      }
+
+      // initial render from localStorage
+      refreshFromLocal(true);
+      // try an immediate API fetch
+      fetchFromApi(true);
+
+      // storage event (other tabs)
+      window.addEventListener('storage', (e) => {
+        if (e.key === 'qualified') refreshFromLocal(true);
+      });
+
+      // BroadcastChannel
+      if ('BroadcastChannel' in window) {
+        const bc = new BroadcastChannel('qualified_channel');
+        bc.addEventListener('message', (ev) => {
+          const payload = ev.data && ev.data.type === 'qualified_update' ? ev.data.data : ev.data;
+          try { localStorage.setItem('qualified', JSON.stringify(payload)); } catch (err) {}
+          refreshFromLocal(true);
+        });
+      }
+
+      // postMessage fallback
+      window.addEventListener('message', (ev) => {
+        if (ev.origin !== window.origin) return;
+        const msg = ev.data;
+        if (!msg) return;
+        if (msg.type === 'qualified_update') {
+          try { localStorage.setItem('qualified', JSON.stringify(msg.data)); } catch (err) {}
+          refreshFromLocal(true);
+        }
+      });
+
+      // SSE (optional): server can push updates to /api/winners/stream
+      if ('EventSource' in window && SSE_URL) {
+        try {
+          const es = new EventSource(SSE_URL);
+          es.onmessage = (evt) => {
+            try {
+              const data = JSON.parse(evt.data);
+              const serialized = JSON.stringify(data);
+              lastApiSerialized = serialized;
+              try { localStorage.setItem('qualified', serialized); } catch(e){}
+              const list = normalizeList(data);
+              doRender(list);
+            } catch(e){}
+          };
+          es.onerror = () => { /* silently ignore; fallback to polling */ };
+        } catch (e){}
+      }
+
+      // Poll API every 3s as a fallback
+      setInterval(() => fetchFromApi(false), 3000);
+
+      // expose helper for debugging
+      window.__updateQualifiedLive = function(data){
+        try { localStorage.setItem('qualified', JSON.stringify(data)); } catch(e){}
+        if ('BroadcastChannel' in window) {
+          try { (new BroadcastChannel('qualified_channel')).postMessage(data); } catch(e){}
+        }
+        try { fetchFromApi(true); } catch(e){}
+        refreshFromLocal(true);
+      };
+
+      // expose clear to global for onclick in markup (keeps scope neat)
+      window.clearWinners = clearWinners;
+    })();
+  </script>
+</body>
+</html>
